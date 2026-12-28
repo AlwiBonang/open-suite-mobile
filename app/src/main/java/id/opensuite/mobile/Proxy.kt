@@ -9,7 +9,24 @@ import kotlin.concurrent.thread
 
 data class Entry(val title: String, val request: String, var response: String = "")
 
+class Held(val request: String) {
+    val latch = java.util.concurrent.CountDownLatch(1)
+    @Volatile var result: String? = null
+    fun release(r: String?) { result = r; latch.countDown() }
+}
+
 object Proxy {
+    @Volatile var intercept = false
+    val held = CopyOnWriteArrayList<Held>()
+
+    private fun rebuild(raw: String): ByteArray {
+        val p = raw.split("\n\n", limit = 2)
+        val body = p.getOrElse(1) { "" }.toByteArray()
+        val head = p[0].trim().split("\n").filter { !it.startsWith("Content-Length:", true) }.toMutableList()
+        if (body.isNotEmpty()) head += "Content-Length: ${body.size}"
+        return head.joinToString("\r\n", postfix = "\r\n\r\n").toByteArray() + body
+    }
+
     const val PORT = 8080
     val history = CopyOnWriteArrayList<Entry>()
     var onChange: () -> Unit = {}
@@ -82,10 +99,19 @@ object Proxy {
         val headers = lines.drop(1).filter { l -> drop.none { l.startsWith(it, true) } }
         val request = (listOf("${first[0]} $path ${first[2]}") + headers + "Accept-Encoding: identity" + "Connection: close")
             .joinToString("\r\n", postfix = "\r\n\r\n")
-        val entry = Entry("${first[0]} ${first[1]}", request.replace("\r\n", "\n") + String(body))
+        var out = request.toByteArray(Charsets.ISO_8859_1) + body
+        var shown = request.replace("\r\n", "\n") + String(body)
+        if (intercept) {
+            val h = Held(shown); held.add(h); onChange()
+            h.latch.await(120, java.util.concurrent.TimeUnit.SECONDS)
+            held.remove(h); onChange()
+            val edited = h.result ?: return
+            if (edited != shown) { out = rebuild(edited); shown = edited }
+        }
+        val entry = Entry("${first[0]} ${first[1]}", shown)
         add(entry)
         Socket(url.host, if (url.port < 0) 80 else url.port).use { remote ->
-            remote.getOutputStream().apply { write(request.toByteArray(Charsets.ISO_8859_1)); write(body); flush() }
+            remote.getOutputStream().apply { write(out); flush() }
             val copy = ByteArrayOutputStream()
             try { pipe(remote.getInputStream(), client.getOutputStream(), copy) }
             finally { entry.response = copy.toString("UTF-8"); onChange() }
